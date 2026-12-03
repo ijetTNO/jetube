@@ -965,6 +965,7 @@ function router(soft){
    case 'channel':renderChannel(x,y||'home');break;
    case 'history':renderHistory();break;
    case 'playlist':renderPlaylist(x);break;
+   case 'post':renderPost(x);break;
    case 'playlists':renderPlaylists();break;
    case 'you':renderYou();break;
    case 'studio':renderStudio(x||'dashboard');break;
@@ -1044,7 +1045,7 @@ function stopHover(){clearTimeout(hovT);hovT=null;hovEl=null;if(hovV){hovV.pause
 function renderHome(){
  const m=me();
  if(!S.videos.some(v=>listed(v)||(m&&v.channelId===m.id))){
-  page(`<div class="empty welcome"><div class="wlogo">${LOGO}</div><h2>Welcome to ${APP}</h2><p>Upload videos up to 100 hours long, make channels, subscribe, like, comment, build playlists and share links. Everything is saved right here in your browser.</p><button class="btn pri" data-act="upload">${I.create} Upload your first video</button> <button class="btn gray" data-act="about">How it works</button></div>`);return}
+  page(`<div class="empty welcome"><div class="wlogo">${LOGO}</div><h2>Welcome to ${APP}</h2><p>Upload videos up to 100 hours long, make channels, subscribe, like, comment, post updates, build playlists and share links. ${CLOUD?'Everything is saved online, so it shows up on every device.':'Everything is saved right here in your browser.'}</p><button class="btn pri" data-act="upload">${I.create} Upload your first video</button> <button class="btn gray" data-act="about">How it works</button></div>`);return}
  const cat=route.q.get('c')||'All';const vs=S.videos.filter(listed);
  const cats=[...new Set(vs.map(v=>v.category))].filter(Boolean).sort();
  const seen=new Set(m?m.history.map(h=>h.id):[]);
@@ -1220,7 +1221,7 @@ function renderChannel(id,tab){
  else if(tab==='playlists')body=pls.length?`<div class="plcards" style="padding:20px 0">${pls.map(p=>plCard(p.id,p.name,p.items.map(vid).filter(Boolean),c)).join('')}</div>`:empty(I.playlist,'No playlists','');
  else if(tab==='posts'){
   if(own)body+=`<div class="post"><div style="display:flex;gap:12px;align-items:center;margin-bottom:8px">${avatar(c,40)}<b>${esc(c.name)}</b></div><div class="fld" style="margin:0"><textarea id="postTx" rows="3" placeholder="Share an update with your subscribers" dir="auto" maxlength="3000"></textarea></div><div style="display:flex;gap:8px;align-items:center;margin-top:8px"><label class="btn gray">${I.image} Image<input type="file" id="postImg" accept="image/*" hidden></label><span class="sm" id="postImgN"></span><span style="flex:1"></span><button class="btn pri" data-act="postNew">Post</button></div></div>`;
-  body+=posts.length?posts.map(p=>{const pl=m&&m.postLikes[p.id];return `<div class="post"><div style="display:flex;gap:12px;align-items:center">${avatar(c,40)}<div style="flex:1"><b>${esc(c.name)}</b> <span class="sm">${ago(p.created)}</span></div>${own?`<button class="ib" data-act="postDel" data-id="${p.id}" title="Delete">${I.trash}</button>`:''}</div><div class="dtx" style="margin-top:10px" dir="auto">${linkify(p.text)}</div>${p.image?`<img class="pimg" src="${burl('p'+p.id,p.image)}" alt="">`:''}<div class="cma" style="margin-top:8px"><button class="ib" data-act="postLike" data-id="${p.id}">${pl?I.like.replace('<svg','<svg style="color:var(--blue)"'):I.like}</button><span>${fmtNum(p.likes||0)}</span></div></div>`}).join(''):(own?'':empty(I.post,'No posts yet',''));
+  body+=posts.length?posts.map(p=>postHTML(p,c,own)).join(''):(own?'':empty(I.post,'No posts yet',''));
  }else{
   const tv=vs.reduce((a,v)=>a+(v.views||0),0);
   body=`<div class="about"><h2 class="sec">Description</h2><div class="dtx" dir="auto">${c.desc?linkify(c.desc):'<span class="sm">No description.</span>'}</div><h2 class="sec">Channel details</h2>
@@ -1231,6 +1232,16 @@ function renderChannel(id,tab){
  page(`<div class="chpage">${c.banner?`<div class="banner" style="background-image:url('${burl('b'+c.id,c.banner)}')"></div>`:''}
  <div class="chhead">${avatar(c,160)}<div style="min-width:0"><h1 dir="auto">${esc(c.name)}</h1><div class="sm"><b style="color:var(--tx)">@${esc(c.handle)}</b> • ${plural(subsOf(c.id),'subscriber')} • ${plural(vs.length,'video')}</div>${dd?`<a class="sm chdesc" href="#/channel/${c.id}/about" dir="auto">${esc(dd)} ›</a>`:`<a class="sm chdesc" href="#/channel/${c.id}/about">More about this channel ›</a>`}<div class="chbtns">${c.remote?`<span class="sm">Channel from a shared link</span>`:subBtn(c)}</div></div></div>
  <div class="tabs">${tabs.map(([k,l])=>`<a class="tab ${k===tab?'on':''}" href="#/channel/${c.id}/${k}">${l}</a>`).join('')}</div>${body}</div>`);
+}
+function postHTML(p,c,own){
+ const m=me(),pl=m&&m.postLikes[p.id];
+ return `<div class="post" id="post-${p.id}"><div style="display:flex;gap:12px;align-items:center"><a href="#/channel/${c.id}">${avatar(c,40)}</a><div style="flex:1;min-width:0"><a href="#/channel/${c.id}"><b>${esc(c.name)}</b></a> <a class="sm" href="#/post/${p.id}" title="${esc(new Date(p.created).toLocaleString())}">${ago(p.created)}</a></div>${own?`<button class="ib" data-act="postDel" data-id="${p.id}" title="Delete">${I.trash}</button>`:''}</div><div class="dtx" style="margin-top:10px" dir="auto">${linkify(p.text)}</div>${p.image?`<img class="pimg" src="${burl('p'+p.id,p.image)}" alt="">`:''}<div class="cma" style="margin-top:8px"><button class="ib" data-act="postLike" data-id="${p.id}" title="Like">${pl?I.like.replace('<svg','<svg style="color:var(--blue)"'):I.like}</button><span>${fmtNum(p.likes||0)}</span><button class="btn" data-act="postShare" data-id="${p.id}" style="margin-left:8px">${I.share.replace('<svg','<svg style="width:18px;height:18px"')} Share</button></div></div>`;
+}
+function renderPost(id){
+ const p=S.posts.find(x=>x.id===id),c=p&&chan(p.channelId);
+ if(!p||!c)return page(empty(I.post,'This post isn\'t available',CLOUD?'It may have been deleted.':'Posts are saved in the browser they were made in, so this link only works there.','<a class="btn pri" href="#/">Go home</a>'));
+ const m=me();document.title=c.name+' post - '+APP;
+ page(`<div class="srch" style="max-width:800px"><a class="lnk" href="#/channel/${c.id}/posts" style="display:inline-block;margin:8px 0">← All posts from ${esc(c.name)}</a>${postHTML(p,c,m&&m.id===c.id)}<div style="display:flex;gap:12px;align-items:center;margin-top:8px">${avatar(c,36)}<div style="flex:1"><a href="#/channel/${c.id}" style="font-weight:500">${esc(c.name)}</a><div class="sm">${plural(subsOf(c.id),'subscriber')}</div></div>${c.remote?'':subBtn(c)}</div></div>`);
 }
 function plCard(id,name,items,owner){
  const f=items[0];
@@ -1376,7 +1387,7 @@ async function deleteChannel(){
 /* ================= notifications ================= */
 function notifText(n){const f=chan(n.from),v=n.videoId&&vid(n.videoId),nm=`<b>${esc(f?f.name:'Someone')}</b>`;
  switch(n.type){case 'upload':return `${nm} uploaded: ${esc(v?v.title:'a video')}`;case 'comment':return `${nm} commented: "${esc(String(n.text).slice(0,90))}"`;case 'reply':return `${nm} replied to you: "${esc(String(n.text).slice(0,90))}"`;case 'sub':return `${nm} subscribed to your channel`;case 'post':return `${nm} posted: "${esc(String(n.text).slice(0,90))}"`;case 'like':return `${nm} liked your video ${esc(v?v.title:'')}`}return ''}
-function notifHref(n){if(n.videoId&&vid(n.videoId))return '#/watch/'+n.videoId;if(n.type==='post')return '#/channel/'+n.from+'/posts';return '#/channel/'+n.from}
+function notifHref(n){if(n.videoId&&vid(n.videoId))return '#/watch/'+n.videoId;if(n.type==='post')return n.postId&&S.posts.some(p=>p.id===n.postId)?'#/post/'+n.postId:'#/channel/'+n.from+'/posts';return '#/channel/'+n.from}
 function openNotifs(anchor){
  const m=me();if(!m)return requireMe();
  const ns=m.notifications.slice(0,60);
@@ -1507,6 +1518,15 @@ async function openShare(v){
  upd();at.onchange=upd;atv.oninput=()=>{at.checked=true;upd()};
  $('#shcopy',bg).onclick=()=>copy(out.value,'Link copied to clipboard');$('#embcopy',bg).onclick=()=>copy($('#shemb',bg).value,'Embed code copied');
 }
+/* generic share sheet (posts, channels) */
+function openShareLink(url,title,note){
+ const bg=modal(`<div class="mh">Share<button class="ib" data-close>${I.x}</button></div><div class="mb"><div class="socs" id="socs"></div><div class="shlink"><input id="shurl" readonly value="${esc(url)}"><button class="btn pri" id="shcopy">Copy</button></div>${note?`<div class="shnote">${note}</div>`:''}</div>`);
+ const e=encodeURIComponent(url),tt=encodeURIComponent(title);
+ const L=[['WhatsApp','#25d366',`https://wa.me/?text=${tt}%20${e}`,'W'],['X','#000',`https://twitter.com/intent/tweet?url=${e}&text=${tt}`,'𝕏'],['Facebook','#1877f2',`https://www.facebook.com/sharer/sharer.php?u=${e}`,'f'],['Telegram','#229ed9',`https://t.me/share/url?url=${e}&text=${tt}`,'➤'],['Reddit','#ff4500',`https://www.reddit.com/submit?url=${e}&title=${tt}`,'r'],['Email','#888',`mailto:?subject=${tt}&body=${e}`,'✉']];
+ $('#socs',bg).innerHTML=(navigator.share?`<button class="soc" id="natshare"><span class="ic" style="background:var(--hover);color:var(--tx)">${I.share}</span>More</button>`:'')+L.map(([n,c,h,l])=>`<a class="soc" href="${h}" target="_blank" rel="noopener"><span class="ic" style="background:${c}">${l}</span>${n}</a>`).join('');
+ const ns=$('#natshare',bg);if(ns)ns.onclick=()=>navigator.share({title,url}).catch(()=>{});
+ $('#shcopy',bg).onclick=()=>copy(url,'Link copied to clipboard');const inp=$('#shurl',bg);inp.onclick=()=>inp.select();
+}
 function copy(t,msg){(navigator.clipboard?navigator.clipboard.writeText(t):Promise.reject()).then(()=>toast(msg||'Copied'),()=>{const a=document.createElement('textarea');a.value=t;document.body.appendChild(a);a.select();try{document.execCommand('copy');toast(msg||'Copied')}catch(e){toast('Copy failed')}a.remove()})}
 
 /* ================= save to playlist ================= */
@@ -1584,7 +1604,8 @@ const A={
  sub(el){const m=requireMe();if(!m)return;const cid=el.dataset.ch;if(m.id===cid)return;if(m.subscriptions.includes(cid))return subMenu(el,cid);m.subscriptions.push(cid);m.bells[cid]='all';saveC(m);notify(cid,{type:'sub',from:m.id});toast('Subscription added');rerender()},
  bellSet(el){const m=me();m.bells[el.dataset.ch]=el.dataset.v;saveC(m);toast(el.dataset.v==='all'?"You'll get all notifications":'Notifications turned off');rerender()},
  async unsub(el){const m=me(),c=chan(el.dataset.ch);if(await confirmDlg('Unsubscribe?',`Unsubscribe from <b>${esc(c.name)}</b>?`,'Unsubscribe')){m.subscriptions=m.subscriptions.filter(x=>x!==c.id);saveC(m);toast('Subscription removed');rerender()}},
- shareCh(el){copy(baseURL()+'#/channel/'+el.dataset.ch,'Channel link copied (works in this browser)')},
+ shareCh(el){const c=chan(el.dataset.ch);if(!c)return;openShareLink(baseURL()+'#/@'+encodeURIComponent(c.handle),c.name+' on '+APP,CLOUD?'Anyone with this link can open the channel.':'Channels are saved in this browser, so this link only works here.')},
+ postShare(el){const p=S.posts.find(x=>x.id===el.dataset.id);if(!p)return;const c=chan(p.channelId)||{};const t=(p.text||'').replace(/\s+/g,' ').trim();openShareLink(baseURL()+'#/post/'+p.id,(c.name?c.name+': ':'')+(t.length>80?t.slice(0,77)+'…':t||'Post on '+APP),CLOUD?'Anyone with this link can see this post.':'Posts are saved in this browser, so this link only works here.')},
  theater(){setKV('theater',!S.kv.theater);const w=$('.watch');if(w)w.classList.toggle('theater',!!S.kv.theater)},
  autoplay(){setKV('autoplay',S.kv.autoplay===false);$('#wside').innerHTML=wSide(curV())},
  plLoop(){setKV('plLoop',!S.kv.plLoop);$('#wside').innerHTML=wSide(curV())},

@@ -439,6 +439,7 @@ details summary{cursor:pointer;font-weight:500;margin-top:16px}
 <div id="mini" hidden><div id="miniSlot"></div><div class="mbar"><div class="mtitle" data-act="miniExpand"></div><button class="ib" data-act="miniExpand" title="Expand"></button><button class="ib" data-act="miniClose" title="Close"></button></div></div>
 <div id="holder"></div>
 <div id="toasts"></div>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
 <script>
 'use strict';
 /* ================= JeTube — single-file video site =================
@@ -540,10 +541,15 @@ const me=()=>S.channels.find(c=>c.id===S.kv.current&&!c.remote)||null;
 const chan=id=>S.channels.find(c=>c.id===id);
 const vid=id=>S.videos.find(v=>v.id===id);
 function setKV(k,v){S.kv[k]=v;return DB.put('kv',{k,v}).catch(dbErr)}
-const saveV=v=>{if(v._temp)return;return DB.put('videos',v).catch(dbErr)};
-const saveC=c=>DB.put('channels',c).catch(dbErr);
-const saveCm=c=>DB.put('comments',c).catch(dbErr);
-const savePost=p=>DB.put('posts',p).catch(dbErr);
+function saveV(v){if(v._temp)return Promise.resolve();if(CLOUD){const m=me();if(!m||m.id!==v.channelId)return Promise.resolve();return cloudSaveVideo(v,false).catch(e=>{console.error(e);toast('Could not save online: '+friendly(e))})}return DB.put('videos',v).catch(dbErr)}
+function saveC(c){if(CLOUD){const m=me();return m&&c.id===m.id?saveMe():Promise.resolve()}return DB.put('channels',c).catch(dbErr)}
+async function saveCm(c){if(!CLOUD)return DB.put('comments',c).catch(dbErr);const m=me();if(!m)return;const v=vid(c.videoId);
+ if(!c._saved){if(c.channelId!==m.id)return;const {error}=await sb.from('comments').insert({id:c.id,video_id:c.videoId,channel_id:c.channelId,text:c.text,parent:c.parent||null,hearted:false,edited:false});if(error)return toast('Comment not saved: '+friendly(error));c._saved=true;return}
+ if(c.channelId!==m.id&&!(v&&v.channelId===m.id))return;const {error}=await sb.from('comments').update({text:c.text,hearted:!!c.hearted,edited:!!c.edited}).eq('id',c.id);if(error)toast('Could not save: '+friendly(error))}
+async function savePost(p){if(!CLOUD)return DB.put('posts',p).catch(dbErr);if(p._saved)return;const m=me();if(!m||p.channelId!==m.id)return;
+ try{if(p.image instanceof Blob)p.image=await uploadFile(`${m.id}/post-${p.id}.jpg`,p.image);const {error}=await sb.from('posts').insert({id:p.id,channel_id:p.channelId,text:p.text,image:p.image||null});if(error)throw error;p._saved=true}catch(e){toast('Post not saved: '+friendly(e))}}
+function delRow(table,id){return CLOUD?sb.from(table).delete().eq('id',id).then(r=>{if(r.error)toast('Could not delete: '+friendly(r.error))}):DB.del(table,id).catch(()=>{})}
+function addView(v){v.views=(v.views||0)+1;if(v._temp)return;if(CLOUD)sb.rpc('add_view',{vid:v.id}).then(r=>{if(r.error)console.warn(r.error)});else saveV(v)}
 function normChannel(c){return Object.assign({desc:'',avatar:null,banner:null,subscriptions:[],bells:{},likes:{},liked:[],cLikes:{},postLikes:{},history:[],historyPaused:false,searches:[],watchLater:[],playlists:[],progress:{},notifications:[],remote:false},c)}
 const pubTime=v=>v.visibility==='scheduled'&&v.publishAt?v.publishAt:v.created;
 const isLive=v=>v.visibility==='public'||(v.visibility==='scheduled'&&v.publishAt<=Date.now());
@@ -592,7 +598,7 @@ function promptDlg(title,label,val='',max=150){return new Promise(res=>{let r=nu
 const busy=t=>`<div style="text-align:center;padding:48px 0"><div class="spin"></div><div>${esc(t)}</div></div>`;
 function empty(icon,title,text,btn=''){return `<div class="empty">${icon}<h2>${title}</h2><p>${text}</p>${btn}</div>`}
 function signIn(icon,title,text){page(empty(icon,title,text,`<button class="btn pri" data-act="newChannel">Create a channel</button>`))}
-function requireMe(){const m=me();if(m)return m;openCreateChannel();toast('Create a channel first — it only takes a second');return null}
+function requireMe(){const m=me();if(m)return m;openCreateChannel();toast(CLOUD&&!SESSION?'Sign in or create an account first':'Create a channel first — it only takes a second');return null}
 
 /* linkify URLs, timestamps, #hashtags (text is escaped first) */
 function linkify(text,stamps){
@@ -661,6 +667,7 @@ async function packData(str){if(window.CompressionStream){try{const st=new Blob(
 async function unpackData(s){const k=s[0],u=unb64u(s.slice(1));if(k==='z'){const st=new Blob([u]).stream().pipeThrough(new DecompressionStream('deflate-raw'));return await new Response(st).text()}return new TextDecoder().decode(u)}
 const baseURL=()=>location.href.split('#')[0];
 async function shareLink(v){
+ if(CLOUD&&!v._temp)return baseURL()+'#/watch/'+v.id;
  const c=chan(v.channelId);let th='';try{th=await smallThumb(v.thumb)}catch(e){}
  const pkg={i:v.id,t:v.title,d:String(v.desc||'').slice(0,600),c:c?c.name:'',h:c?c.handle:'',k:c?c.color:'#777',u:v.type==='url'?v.url:'',th,du:Math.round(v.duration||0),w:v.width,hh:v.height,cr:pubTime(v),g:v.category,tg:(v.tags||[]).slice(0,8)};
  return baseURL()+'#/s/'+await packData(JSON.stringify(pkg));
@@ -668,12 +675,13 @@ async function shareLink(v){
 
 /* ---------- notifications ---------- */
 function notify(target,n){
- if(target===n.from)return;const c=chan(target);if(!c||c.remote)return;
+ if(target===n.from)return;
+ if(CLOUD){const m=me();if(!m||n.from!==m.id)return;sb.from('notifications').insert({id:uid('n'),target,from_id:n.from,type:n.type,video_id:n.videoId||null,post_id:n.postId||null,text:n.text?String(n.text).slice(0,300):null}).then(r=>{if(r.error)console.warn(r.error)});return}const c=chan(target);if(!c||c.remote)return;
  c.notifications.unshift(Object.assign({id:uid('n'),at:Date.now(),read:false},n));
  if(c.notifications.length>150)c.notifications.length=150;saveC(c);
 }
 function notifySubs(v){for(const c of S.channels)if(!c.remote&&c.subscriptions.includes(v.channelId)&&c.bells[v.channelId]!=='none')notify(c.id,{type:'upload',from:v.channelId,videoId:v.id})}
-function checkScheduled(){let ch=false;for(const v of S.videos)if(v.visibility==='scheduled'&&v.publishAt<=Date.now()&&!v.notified){v.notified=true;saveV(v);notifySubs(v);ch=true}if(ch)updateTop()}
+function checkScheduled(){let ch=false;const mm=me();for(const v of S.videos)if((!CLOUD||(mm&&v.channelId===mm.id))&&v.visibility==='scheduled'&&v.publishAt<=Date.now()&&!v.notified){v.notified=true;saveV(v);notifySubs(v);ch=true}if(ch)updateTop()}
 
 /* ---------- ranking ---------- */
 function hashf(s){let h=2166136261;for(let i=0;i<s.length;i++){h^=s.charCodeAt(i);h=Math.imul(h,16777619)}return ((h>>>0)%1000)/1000}
@@ -687,6 +695,180 @@ function related(v){
  return S.videos.filter(x=>x.id!==v.id&&listed(x)).map(x=>{let s=0;if(x.channelId===v.channelId)s+=3;if(x.category===v.category)s+=2;
   s+=(x.tags||[]).filter(t=>(v.tags||[]).includes(t)).length*1.5;s+=tokens(x.title).filter(w=>words.has(w)).length;s+=Math.log10((x.views||0)+1)*.5+hashf(x.id+v.id)*.6;
   if(m&&m.progress[x.id]>=x.duration*.9)s-=3;if(isShort(x))s-=2;return [s,x]}).sort((a,b)=>b[0]-a[0]).map(a=>a[1]);
+}
+
+/* =====================================================================
+   ONLINE MODE (Supabase)
+   Paste your Supabase Project URL and Publishable (or anon) key below.
+   Leave them empty and JeTube works offline (saved in this browser only).
+   ===================================================================== */
+const CONFIG={
+ SUPABASE_URL:'https://ciwnbvmpmatkwwledoqt.supabase.co',
+ SUPABASE_KEY:'sb_publishable_ecAAJJHIi0KW0mDWoS1e1Q_tKIQnsYa',
+};
+const CLOUD=!!(CONFIG.SUPABASE_URL&&CONFIG.SUPABASE_KEY);
+const SB_URL=CONFIG.SUPABASE_URL.replace(/\/+$/,'');
+const CHUNK=45*1024*1024; // free plan allows 50 MB per file, so big videos are split into 45 MB pieces
+let sb=null,SESSION=null,SNAP=null,syncChain=Promise.resolve(),lastPriv=0,privTimer=null,lastLoad=0,pendingAvatar=null;
+const tsOf=x=>x?Date.parse(x):null,iso=t=>t?new Date(t).toISOString():null;
+const pubUrl=p=>`${SB_URL}/storage/v1/object/public/media/${p}`;
+const partUrl=(v,i)=>pubUrl(`${v.channelId}/${v.id}/part${i}`);
+function friendly(e){const m=String(e&&e.message||e||'');if(/duplicate key.*handle/i.test(m))return 'That handle is already taken';if(/row-level security/i.test(m))return 'Not allowed (are you signed in?)';if(/Failed to fetch|NetworkError/i.test(m))return 'No connection to the server';return m}
+
+async function fetchAll(table,build){let out=[],from=0;for(;;){let q=sb.from(table).select('*');if(build)q=build(q);const {data,error}=await q.range(from,from+999);if(error)throw error;out=out.concat(data);if(data.length<1000)break;from+=1000}return out}
+function rowV(r){return {id:r.id,channelId:r.channel_id,title:r.title,desc:r.descr||'',tags:r.tags||[],category:r.category||'',visibility:r.visibility||'public',publishAt:tsOf(r.publish_at),type:r.type,url:r.url,parts:r.parts||0,mime:r.mime||'',fileName:r.file_name||'',size:+r.size||0,duration:+r.duration||0,width:r.width||0,height:r.height||0,thumb:r.thumb||'',subs:r.subs||null,views:+r.views||0,commentsOff:!!r.comments_off,pinned:r.pinned||null,notified:!!r.notified,created:tsOf(r.created_at),likes:0,dislikes:0}}
+function vRow(v){return {id:v.id,channel_id:v.channelId,title:v.title,descr:v.desc||'',tags:v.tags||[],category:v.category||'',visibility:v.visibility,publish_at:iso(v.publishAt),type:v.type,url:v.url||null,parts:v.parts||0,mime:v.mime||'',file_name:v.fileName||'',size:v.size||0,duration:v.duration||0,width:v.width||0,height:v.height||0,thumb:typeof v.thumb==='string'?v.thumb:null,subs:typeof v.subs==='string'?v.subs:null,comments_off:!!v.commentsOff,pinned:v.pinned||null,notified:!!v.notified,created_at:iso(v.created)}}
+
+async function cloudLoad(){
+ const uid=SESSION&&SESSION.user.id;
+ const [ch,vs,lk,su,cm,cl,ps,pl,pls]=await Promise.all(['channels','videos','likes','subs','comments','comment_likes','posts','post_likes','playlists'].map(t=>fetchAll(t)));
+ let ud=null,nt=[];
+ if(uid){const r=await sb.from('user_data').select('data').eq('user_id',uid).maybeSingle();ud=r.data&&r.data.data;nt=await fetchAll('notifications',q=>q.eq('target',uid).order('created_at',{ascending:false}))}
+ const channels=ch.map(r=>normChannel({id:r.id,name:r.name,handle:r.handle,desc:r.descr||'',color:r.color||'#555',avatar:r.avatar||null,banner:r.banner||null,created:tsOf(r.created_at)}));
+ const cmap=new Map(channels.map(c=>[c.id,c])),videos=vs.map(rowV),vmap=new Map(videos.map(v=>[v.id,v]));
+ for(const r of lk){const v=vmap.get(r.video_id);if(v){if(r.value===1)v.likes++;else if(r.value===-1)v.dislikes++}}
+ for(const r of su){const c=cmap.get(r.user_id);if(c){c.subscriptions.push(r.channel_id);c.bells[r.channel_id]=r.bell||'all'}}
+ const comments=cm.map(r=>({id:r.id,videoId:r.video_id,channelId:r.channel_id,text:r.text,parent:r.parent||null,hearted:!!r.hearted,edited:!!r.edited,created:tsOf(r.created_at),likes:0,_saved:true}));
+ const cmMap=new Map(comments.map(c=>[c.id,c]));for(const r of cl)if(r.value===1){const c=cmMap.get(r.comment_id);if(c)c.likes++}
+ const posts=ps.map(r=>({id:r.id,channelId:r.channel_id,text:r.text||'',image:r.image||null,created:tsOf(r.created_at),likes:0,_saved:true}));
+ const pmap=new Map(posts.map(p=>[p.id,p]));for(const r of pl){const p=pmap.get(r.post_id);if(p)p.likes++}
+ for(const r of pls){const c=cmap.get(r.owner);if(c)c.playlists.push({id:r.id,name:r.name,vis:r.vis,items:r.items||[],created:tsOf(r.created_at),updated:tsOf(r.updated_at)})}
+ for(const c of channels)c.playlists.sort((a,b)=>b.created-a.created);
+ const m=uid&&cmap.get(uid);
+ if(m){
+  for(const r of lk)if(r.user_id===uid)m.likes[r.video_id]=r.value;
+  for(const r of cl)if(r.user_id===uid)m.cLikes[r.comment_id]=r.value;
+  for(const r of pl)if(r.user_id===uid)m.postLikes[r.post_id]=1;
+  const d=ud||{};m.history=d.history||[];m.watchLater=d.watchLater||[];m.progress=d.progress||{};m.searches=d.searches||[];m.historyPaused=!!d.historyPaused;
+  const likedIds=lk.filter(r=>r.user_id===uid&&r.value===1).sort((a,b)=>tsOf(b.created_at)-tsOf(a.created_at)).map(r=>r.video_id);
+  const order=(d.liked||[]).filter(id=>likedIds.includes(id));m.liked=[...order,...likedIds.filter(id=>!order.includes(id))];
+  m.notifications=nt.map(r=>({id:r.id,type:r.type,from:r.from_id,videoId:r.video_id,postId:r.post_id,text:r.text,read:!!r.read,at:tsOf(r.created_at)}));
+ }
+ S.channels=channels;S.videos=videos;S.comments=comments;S.posts=posts;S.kv.current=m?m.id:null;
+ SNAP=m?snapOf(m):null;lastLoad=Date.now();
+}
+
+/* ---- sync my own channel by comparing with the last saved snapshot ---- */
+const privJSON=m=>JSON.stringify({history:m.history,watchLater:m.watchLater,liked:m.liked,progress:m.progress,searches:m.searches,historyPaused:m.historyPaused});
+function snapOf(m){return {prof:JSON.stringify([m.name,m.handle,m.desc,m.color]),avatar:m.avatar,banner:m.banner,subs:Object.fromEntries(m.subscriptions.map(id=>[id,m.bells[id]||'all'])),likes:{...m.likes},cLikes:{...m.cLikes},postLikes:{...m.postLikes},pls:Object.fromEntries(m.playlists.map(p=>[p.id,JSON.stringify([p.name,p.vis,p.items])])),priv:privJSON(m),notifs:Object.fromEntries(m.notifications.map(n=>[n.id,n.read]))}}
+function diff(a,b){const add=[],del=[],chg=[];for(const k in b){if(!(k in a))add.push(k);else if(a[k]!==b[k])chg.push(k)}for(const k in a)if(!(k in b))del.push(k);return {add,del,chg}}
+async function syncMe(force){
+ const m=me();if(!m||!SNAP)return;const o=SNAP;
+ if(m.avatar instanceof Blob)m.avatar=await uploadFile(`${m.id}/avatar-${Date.now()}.jpg`,m.avatar);
+ if(m.banner instanceof Blob)m.banner=await uploadFile(`${m.id}/banner-${Date.now()}.jpg`,m.banner);
+ const n=snapOf(m),jobs=[],errs=[];const run=q=>jobs.push(Promise.resolve(q).then(r=>{if(r&&r.error)errs.push(r.error)}));
+ if(n.prof!==o.prof||n.avatar!==o.avatar||n.banner!==o.banner)run(sb.from('channels').update({name:m.name,handle:m.handle,descr:m.desc||'',color:m.color,avatar:m.avatar||null,banner:m.banner||null}).eq('id',m.id));
+ let d=diff(o.subs,n.subs);
+ for(const k of d.add)run(sb.from('subs').insert({user_id:m.id,channel_id:k,bell:n.subs[k]}));
+ for(const k of d.chg)run(sb.from('subs').update({bell:n.subs[k]}).eq('user_id',m.id).eq('channel_id',k));
+ for(const k of d.del)run(sb.from('subs').delete().eq('user_id',m.id).eq('channel_id',k));
+ d=diff(o.likes,n.likes);for(const k of [...d.add,...d.chg])run(sb.from('likes').upsert({user_id:m.id,video_id:k,value:n.likes[k]}));for(const k of d.del)run(sb.from('likes').delete().eq('user_id',m.id).eq('video_id',k));
+ d=diff(o.cLikes,n.cLikes);for(const k of [...d.add,...d.chg])run(sb.from('comment_likes').upsert({user_id:m.id,comment_id:k,value:n.cLikes[k]}));for(const k of d.del)run(sb.from('comment_likes').delete().eq('user_id',m.id).eq('comment_id',k));
+ d=diff(o.postLikes,n.postLikes);for(const k of d.add)run(sb.from('post_likes').insert({user_id:m.id,post_id:k}));for(const k of d.del)run(sb.from('post_likes').delete().eq('user_id',m.id).eq('post_id',k));
+ d=diff(o.pls,n.pls);for(const k of [...d.add,...d.chg]){const p=m.playlists.find(x=>x.id===k);run(sb.from('playlists').upsert({id:p.id,owner:m.id,name:p.name,vis:p.vis,items:p.items,created_at:iso(p.created||Date.now()),updated_at:iso(Date.now())}))}for(const k of d.del)run(sb.from('playlists').delete().eq('id',k));
+ if(n.priv!==o.priv){if(force||Date.now()-lastPriv>15000){lastPriv=Date.now();run(sb.from('user_data').upsert({user_id:m.id,data:JSON.parse(n.priv),updated_at:iso(Date.now())}))}else{n.priv=o.priv;clearTimeout(privTimer);privTimer=setTimeout(()=>saveMe(true),15500)}}
+ d=diff(o.notifs,n.notifs);const read=d.chg.filter(k=>n.notifs[k]);if(read.length)run(sb.from('notifications').update({read:true}).in('id',read));if(d.del.length)run(sb.from('notifications').delete().in('id',d.del));
+ await Promise.all(jobs);SNAP=n;
+ if(errs.length){console.error(errs);toast('Could not save online: '+friendly(errs[0]),5000)}
+}
+function saveMe(force){syncChain=syncChain.then(()=>syncMe(force)).catch(e=>{console.error(e);toast('Could not save online: '+friendly(e),5000)});return syncChain}
+
+/* ---- storage uploads (XHR so we get progress) ---- */
+async function uploadFile(path,blob,onProg){
+ const {data}=await sb.auth.getSession();const tok=data.session&&data.session.access_token;if(!tok)throw new Error('You are signed out. Sign in again.');
+ return new Promise((res,rej)=>{const x=new XMLHttpRequest();x.open('POST',`${SB_URL}/storage/v1/object/media/${path}`);
+  x.setRequestHeader('Authorization','Bearer '+tok);x.setRequestHeader('apikey',CONFIG.SUPABASE_KEY);x.setRequestHeader('x-upsert','true');x.setRequestHeader('cache-control','max-age=31536000');x.setRequestHeader('Content-Type',blob.type||'application/octet-stream');
+  if(onProg)x.upload.onprogress=e=>onProg(e.loaded);
+  x.onload=()=>{if(x.status<300)return res(pubUrl(path));let msg=x.responseText;try{msg=JSON.parse(msg).message||msg}catch(e){}rej(new Error(x.status===413||/exceed|too large|quota/i.test(msg)?'The online storage is full or the file is too big (free plan: 1 GB total).':msg))};
+  x.onerror=()=>rej(new Error('Network error while uploading'));x.send(blob)});
+}
+async function cloudSaveVideo(v,insert){
+ if(v.thumb instanceof Blob)v.thumb=await uploadFile(`${v.channelId}/${v.id}/thumb-${Date.now()}.jpg`,v.thumb);
+ if(v.subs instanceof Blob)v.subs=await uploadFile(`${v.channelId}/${v.id}/subs-${Date.now()}.vtt`,v.subs);
+ const row=vRow(v);if(insert)row.views=v.views||0;
+ const {error}=insert?await sb.from('videos').insert(row):await sb.from('videos').update(row).eq('id',v.id);if(error)throw error;
+}
+async function cloudPublish(v,file,onProg){
+ if(file){const n=Math.max(1,Math.ceil(file.size/CHUNK));v.parts=n;let done=0;
+  for(let i=0;i<n;i++){const part=file.slice(i*CHUNK,Math.min(file.size,(i+1)*CHUNK),file.type||'video/mp4');await uploadFile(`${v.channelId}/${v.id}/part${i}`,part,l=>onProg&&onProg((done+l)/file.size));done+=part.size}}
+ await cloudSaveVideo(v,true);
+}
+async function cloudRemoveFolder(prefix){const st=sb.storage.from('media');const {data}=await st.list(prefix,{limit:1000});if(data&&data.length)await st.remove(data.filter(f=>f.id).map(f=>prefix+'/'+f.name))}
+
+/* ---- where a video plays from ---- */
+async function videoSrc(v,o={}){
+ if(v.type==='url')return {src:v.url,remote:true};
+ if(CLOUD&&!v._local){
+  const n=v.parts||1;if(n<=1)return {src:partUrl(v,0),remote:true};if(o.preview)return null;
+  const blobs=[];let got=0;
+  for(let i=0;i<n;i++){const r=await fetch(partUrl(v,i));if(!r.ok)throw new Error('missing part');const rd=r.body.getReader(),ch=[];for(;;){const {done,value}=await rd.read();if(done)break;ch.push(value);got+=value.length;o.onProg&&o.onProg(Math.min(1,got/(v.size||1)))}blobs.push(new Blob(ch))}
+  return {src:URL.createObjectURL(new Blob(blobs,{type:v.mime||'video/mp4'})),revoke:true};
+ }
+ const f=await DB.get('files',v.id).catch(()=>null);return f?{src:URL.createObjectURL(f.blob),revoke:true}:null;
+}
+
+/* ---- accounts ---- */
+function openAuth(mode='signin'){
+ const up=mode==='signup';let av=pendingAvatar;
+ const bg=modal(`<div class="mh">${up?'Create your JeTube account':'Sign in to JeTube'}<button class="ib" data-close>${I.x}</button></div><div class="mb">
+ <div class="tabs" style="margin:-8px 0 20px"><a class="tab ${up?'':'on'}" data-m="signin" href="javascript:void 0">Sign in</a><a class="tab ${up?'on':''}" data-m="signup" href="javascript:void 0">Create account</a></div>
+ ${up?`<div style="text-align:center;margin-bottom:12px"><label style="cursor:pointer;display:inline-block"><span id="auav">${av?`<img class="av" src="${URL.createObjectURL(av)}" style="width:80px;height:80px">`:avatar(null,80)}</span><input type="file" accept="image/*" hidden id="aufile"></label><div class="lnk" style="font-weight:500;margin-top:4px">Channel picture</div></div><label class="fld"><label>Channel name</label><input id="auname" maxlength="50" dir="auto"></label>`:''}
+ <label class="fld"><label>Email</label><input id="auemail" type="email" autocomplete="email"></label><label class="fld"><label>Password ${up?'(at least 6 characters)':''}</label><input id="aupass" type="password" autocomplete="${up?'new-password':'current-password'}"></label>
+ ${up?'':`<a class="lnk sm" id="auforgot" href="javascript:void 0">Forgot password?</a>`}<div id="aumsg" class="sm" style="margin-top:10px"></div></div>
+ <div class="mf"><button class="btn" data-close>Cancel</button><button class="btn pri" id="auok">${up?'Create account':'Sign in'}</button></div>`);
+ $$('.tab',bg).forEach(t=>t.onclick=()=>{if(t.dataset.m!==mode){bg.close();openAuth(t.dataset.m)}});
+ const msg=t=>$('#aumsg',bg).innerHTML=t;(up?$('#auname',bg):$('#auemail',bg)).focus();
+ if(up)$('#aufile',bg).onchange=async e=>{const f=e.target.files[0];if(!f)return;av=pendingAvatar=await resizeImg(f,256,256,true);$('#auav',bg).innerHTML=`<img class="av" src="${URL.createObjectURL(av)}" style="width:80px;height:80px">`};
+ const fg=$('#auforgot',bg);if(fg)fg.onclick=async()=>{const em=$('#auemail',bg).value.trim();if(!em)return msg('Type your email first.');const {error}=await sb.auth.resetPasswordForEmail(em,{redirectTo:baseURL()});msg(error?friendly(error):'Check your email for a password reset link.')};
+ const go=async()=>{const email=$('#auemail',bg).value.trim(),password=$('#aupass',bg).value;if(!email||!password)return msg('Enter your email and password.');
+  const btn=$('#auok',bg);btn.disabled=true;msg('Please wait…');
+  try{
+   if(up){const name=$('#auname',bg).value.trim();if(!name){btn.disabled=false;return msg('Give your channel a name.')}
+    localStorage.setItem('jt_pending',JSON.stringify({name}));
+    const {data,error}=await sb.auth.signUp({email,password,options:{emailRedirectTo:baseURL()}});if(error)throw error;
+    if(!data.session){btn.disabled=false;return msg(`<b style="color:var(--tx)">Almost done!</b> We sent a confirmation link to ${esc(email)}. Click it, then sign in here.`)}
+    SESSION=data.session;
+   }else{const {data,error}=await sb.auth.signInWithPassword({email,password});if(error)throw error;SESSION=data.session}
+   bg.sticky=false;bg.close();await afterSignIn();
+  }catch(e){btn.disabled=false;msg(`<span style="color:#ff6b6b">${esc(/Invalid login/i.test(e.message)?'Wrong email or password.':/not confirmed/i.test(e.message)?'Confirm your email first (check your inbox), then sign in.':friendly(e))}</span>`)}
+ };
+ $('#auok',bg).onclick=go;$('#aupass',bg).onkeydown=e=>{if(e.key==='Enter')go()};
+}
+async function afterSignIn(){
+ try{await cloudLoad()}catch(e){toast(friendly(e));return}
+ if(!me()){const p=JSON.parse(localStorage.getItem('jt_pending')||'null');if(p&&p.name){try{await createCloudChannel(p.name,pendingAvatar);localStorage.removeItem('jt_pending')}catch(e){toast(friendly(e));openChannelSetup()}}else openChannelSetup()}
+ if(me())toast('Signed in as '+me().name);rerender();
+}
+async function createCloudChannel(name,av){
+ const id=SESSION.user.id;let avatarUrl=null;if(av){try{avatarUrl=await uploadFile(`${id}/avatar-${Date.now()}.jpg`,av)}catch(e){}}
+ let handle=uniqueHandle(name.replace(/\s+/g,''));
+ let {error}=await sb.from('channels').insert({id,name,handle,descr:'',color:COLORS[Math.floor(Math.random()*COLORS.length)],avatar:avatarUrl});
+ if(error&&/duplicate key.*handle/i.test(error.message)){handle=handle+Math.floor(Math.random()*9000+1000);({error}=await sb.from('channels').insert({id,name,handle,descr:'',color:COLORS[0],avatar:avatarUrl}))}
+ if(error)throw error;pendingAvatar=null;await cloudLoad();
+}
+function openChannelSetup(){
+ let av=null;const bg=modal(`<div class="mh">Set up your channel<button class="ib" data-close>${I.x}</button></div><div class="mb"><div style="text-align:center;margin-bottom:12px"><label style="cursor:pointer;display:inline-block"><span id="csav">${avatar(null,80)}</span><input type="file" accept="image/*" hidden id="csfile"></label></div><label class="fld"><label>Channel name</label><input id="csname" maxlength="50" dir="auto"></label></div><div class="mf"><button class="btn" data-act="signOut">Sign out</button><button class="btn pri" id="csok">Create channel</button></div>`);
+ $('#csfile',bg).onchange=async e=>{const f=e.target.files[0];if(!f)return;av=await resizeImg(f,256,256,true);$('#csav',bg).innerHTML=`<img class="av" src="${URL.createObjectURL(av)}" style="width:80px;height:80px">`};
+ $('#csok',bg).onclick=async()=>{const n=$('#csname',bg).value.trim();if(!n)return toast('Give your channel a name');$('#csok',bg).disabled=true;try{await createCloudChannel(n,av);bg.close();toast('Welcome to JeTube, '+n+'!');rerender()}catch(e){$('#csok',bg).disabled=false;toast(friendly(e))}};
+}
+function openNewPassword(){const bg=modal(`<div class="mh">Choose a new password</div><div class="mb"><label class="fld"><label>New password</label><input id="npw" type="password" autocomplete="new-password"></label></div><div class="mf"><button class="btn pri" id="npok">Save password</button></div>`);$('#npok',bg).onclick=async()=>{const {error}=await sb.auth.updateUser({password:$('#npw',bg).value});if(error)return toast(friendly(error));bg.close();toast('Password changed')}}
+async function cloudRefresh(force){
+ if(!CLOUD||document.hidden)return;if(!force&&Date.now()-lastLoad<30000)return;lastLoad=Date.now();
+ await syncChain;try{await cloudLoad()}catch(e){return}
+ const ae=document.activeElement;
+ if($('.mbg')||(ae&&ae.matches&&ae.matches('textarea,input,select'))||U.replyTo||U.editC||route.parts[0]==='studio'&&route.parts[1]==='customize'){updateTop();return}
+ rerender();
+}
+/* copy videos that were saved in this browser (before going online) up to the online channel */
+async function migrateLocal(){
+ const m=me();if(!m)return;const lv=(await DB.all('videos')).filter(v=>!vid(v.id));if(!lv.length)return toast('Nothing left to copy');
+ const bg=modal(`<div class="mh">Copying your videos online</div><div class="mb"><div class="spin"></div><p id="mgmsg" style="text-align:center">Starting…</p><p class="sm" style="text-align:center">Keep this tab open.</p></div>`);bg.sticky=true;let ok=0;
+ for(let i=0;i<lv.length;i++){const v=lv[i];const set=t=>$('#mgmsg',bg).textContent=`Video ${i+1} of ${lv.length}: ${v.title} — ${t}`;
+  try{let file=null;if(v.type==='file'){const f=await DB.get('files',v.id);if(!f){set('file missing, skipped');continue}file=f.blob;if(!file.type)file=new Blob([file],{type:v.mime||'video/mp4'})}
+   const nv=Object.assign({},v,{channelId:m.id,notified:true,pinned:null,likes:0,dislikes:0,parts:0});
+   await cloudPublish(nv,file,p=>set(Math.round(p*100)+'%'));S.videos.push(nv);ok++}
+  catch(e){console.error(e);set('failed: '+friendly(e));await sleep(2500)}}
+ bg.sticky=false;bg.close();toast(`Copied ${ok} video${ok===1?'':'s'} to your online channel`);await cloudLoad();rerender();
 }
 
 /* ================= player (one <video> that moves between watch page and miniplayer) ================= */
@@ -707,14 +889,14 @@ function unloadSrc(){const el=P.el;el.pause();saveProgress();if(P.revoke&&P.url)
 async function playVideo(v,start){
  clearNext();const tok=++P.token;P.miniClosed=false;
  if(P.vid!==v.id){
-  unloadSrc();let src;
-  if(v.type==='url')src=v.url;
-  else{let f=null;try{f=await DB.get('files',v.id)}catch(e){}if(tok!==P.token)return;
-   if(!f){P.vid=v.id;P.v=v;boxMsg(`${I.video.replace('<svg','<svg style="width:64px;height:64px;margin:0 auto 12px;opacity:.5"')}This video file isn't saved in this browser.<br><span class="sm">Uploaded files only play in the browser they were uploaded from.</span>`);return}
-   src=URL.createObjectURL(f.blob);P.revoke=true}
+  unloadSrc();P.vid=v.id;P.v=v;let r=null;
+  try{r=await videoSrc(v,{onProg:p=>{if(tok===P.token)boxMsg(`<div class="spin"></div>Loading video… ${Math.round(p*100)}%`)}})}catch(e){console.error(e)}
+  if(tok!==P.token){if(r&&r.revoke)URL.revokeObjectURL(r.src);return}
+  if(!r){boxMsg(`${I.video.replace('<svg','<svg style="width:64px;height:64px;margin:0 auto 12px;opacity:.5"')}${CLOUD?"This video couldn't be loaded.":"This video file isn't saved in this browser.<br><span class=\"sm\">Uploaded files only play in the browser they were uploaded from.</span>"}`);return}
+  boxMsg('');const src=r.src;P.revoke=!!r.revoke;
   P.url=src;P.vid=v.id;P.v=v;P.watched=0;P.counted=false;P.hist=false;P.last=0;
   const el=P.el;
-  if(v.subs){const tr=document.createElement('track');tr.kind='subtitles';tr.label='Subtitles';tr.srclang='en';tr.src=burl('s'+v.id,v.subs);el.appendChild(tr)}
+  if(v.subs){let sb_=v.subs;if(typeof sb_==='string'&&/^https?:/.test(sb_)){try{sb_=await (await fetch(sb_)).blob()}catch(e){sb_=null}}if(sb_&&tok===P.token){const tr=document.createElement('track');tr.kind='subtitles';tr.label='Subtitles';tr.srclang='en';tr.src=burl('s'+v.id,sb_);el.appendChild(tr)}}
   let st=start;if(st==null){const m=me(),p=m&&m.progress[v.id];if(p>10&&p<v.duration*.95)st=p}
   if(st)el.addEventListener('loadedmetadata',()=>{try{el.currentTime=Math.min(st,(el.duration||st+1)-0.5)}catch(e){}},{once:true});
   el.src=src;
@@ -725,7 +907,7 @@ async function playVideo(v,start){
 function onPlay(){const v=P.v,m=me();if(!v||v._temp)return;if(!P.hist&&m&&!m.historyPaused){P.hist=true;m.history=m.history.filter(h=>h.id!==v.id);m.history.unshift({id:v.id,at:Date.now()});if(m.history.length>1000)m.history.length=1000;saveC(m)}}
 function onTime(){
  const el=P.el,v=P.v;if(!v)return;const t=el.currentTime,d=t-P.last;if(d>0&&d<1.5)P.watched+=d;P.last=t;
- if(!P.counted&&P.watched>=Math.min(30,(el.duration||v.duration||60)*.3)){P.counted=true;v.views=(v.views||0)+1;saveV(v);const vc=$('#vcount');if(vc)vc.textContent=U.descOpen?v.views.toLocaleString()+' views':plural(v.views,'view')}
+ if(!P.counted&&P.watched>=Math.min(30,(el.duration||v.duration||60)*.3)){P.counted=true;addView(v);const vc=$('#vcount');if(vc)vc.textContent=U.descOpen?v.views.toLocaleString()+' views':plural(v.views,'view')}
  if(Date.now()-P.lastSave>5000)saveProgress();
 }
 function saveProgress(){const v=P.v,m=me();if(!v||!m||v._temp)return;P.lastSave=Date.now();const t=P.el.currentTime;if(!t)return;m.progress[v.id]=P.el.ended?v.duration:t;saveC(m)}
@@ -758,7 +940,7 @@ function closeMini(){P.miniClosed=true;unloadSrc();$('#holder').appendChild(P.bo
 
 /* ================= router ================= */
 const cleanups=[];
-function parseHash(){const h=location.hash.slice(1)||'/';const i=h.indexOf('?');const p=i<0?h:h.slice(0,i),q=i<0?'':h.slice(i+1);return {parts:p.split('/').filter(Boolean).map(s=>{try{return decodeURIComponent(s)}catch(e){return s}}),q:new URLSearchParams(q)}}
+function parseHash(){let h=location.hash.slice(1)||'/';if(/access_token=|error_description=|type=recovery/.test(h))h='/';const i=h.indexOf('?');const p=i<0?h:h.slice(0,i),q=i<0?'':h.slice(i+1);return {parts:p.split('/').filter(Boolean).map(s=>{try{return decodeURIComponent(s)}catch(e){return s}}),q:new URLSearchParams(q)}}
 function layout(){
  const w=innerWidth,a=route.parts[0],b=document.body;
  const dmode=a==='watch'||a==='s'||w<792;b.classList.toggle('dmode',dmode);
@@ -851,8 +1033,8 @@ document.addEventListener('mouseover',e=>{const t=e.target.closest&&e.target.clo
 document.addEventListener('mouseout',e=>{if(hovEl&&!hovEl.contains(e.relatedTarget))stopHover()});
 async function startHover(t){
  const v=vid(t.dataset.prev);if(!v||v.id===P.vid)return;let src;
- if(v.type==='url')src=v.url;else{let f=null;try{f=await DB.get('files',v.id)}catch(e){}if(!f||hovEl!==t)return;src=URL.createObjectURL(f.blob)}
- const el=document.createElement('video');el.muted=true;el.playsInline=true;el.className='hovv';el._u=v.type==='file'?src:null;el.src=src;
+ let r=null;try{r=await videoSrc(v,{preview:true})}catch(e){}if(!r||hovEl!==t){if(r&&r.revoke)URL.revokeObjectURL(r.src);return}src=r.src;
+ const el=document.createElement('video');el.muted=true;el.playsInline=true;el.className='hovv';el._u=r.revoke?src:null;el.src=src;
  const p=me()&&me().progress[v.id];if(p&&p<v.duration*.95)el.currentTime=p;
  t.appendChild(el);hovV=el;el.play().catch(()=>{});
 }
@@ -899,7 +1081,7 @@ function subBtn(c,small){
 function wRow(v){
  const c=v._ch||chan(v.channelId),m=me(),r=m?m.likes[v.id]||0:0,inWL=m&&m.watchLater.includes(v.id);
  return `<div class="chrow">${avatar(c,40)}<div style="min-width:0;margin-right:12px"><a class="chn" ${v._temp?'':`href="#/channel/${c?c.id:''}"`}>${esc(c?c.name:'Unknown')}</a><div class="subc">${v._temp?'@'+esc(c.handle):plural(c?subsOf(c.id):0,'subscriber')}</div></div>${v._temp?'':subBtn(c)}</div>
- <div class="acts">${v._temp?`<button class="pill" data-act="saveShared">${I.save} Save to my ${APP}</button>`:`<div class="lgroup"><button class="pill" data-act="like" data-id="${v.id}" title="I like this">${r===1?I.like.replace('<svg','<svg style="color:var(--blue)"'):I.like} ${fmtNum(v.likes||0)}</button><button class="pill flip" data-act="dislike" data-id="${v.id}" title="I dislike this">${r===-1?I.like.replace('<svg','<svg style="color:var(--blue)"'):I.like}</button></div>
+ <div class="acts">${v._temp?(CLOUD?'':`<button class="pill" data-act="saveShared">${I.save} Save to my ${APP}</button>`):`<div class="lgroup"><button class="pill" data-act="like" data-id="${v.id}" title="I like this">${r===1?I.like.replace('<svg','<svg style="color:var(--blue)"'):I.like} ${fmtNum(v.likes||0)}</button><button class="pill flip" data-act="dislike" data-id="${v.id}" title="I dislike this">${r===-1?I.like.replace('<svg','<svg style="color:var(--blue)"'):I.like}</button></div>
  <button class="pill" data-act="share" data-id="${v.id}">${I.share} Share</button><button class="pill" data-act="saveTo" data-id="${v.id}">${inWL?I.check:I.save} Save</button><button class="pill" data-act="download" data-id="${v.id}">${I.download} Download</button>`}<button class="pill" data-act="theater" title="Theater mode (t)">${I.theater}</button></div>`;
 }
 function wDesc(v){
@@ -969,9 +1151,9 @@ function renderShorts(start){
 async function activateShort(sec){
  const id=sec.dataset.id,v=vid(id),el=$('video',sec);if(!v)return;
  if(route.parts[0]==='shorts')history.replaceState(null,'','#/shorts/'+id);
- if(!el.getAttribute('src')){let src;if(v.type==='url')src=v.url;else{const f=await DB.get('files',id).catch(()=>null);if(!f)return;src=URL.createObjectURL(f.blob);shortUrls.push(src)}if(route.parts[0]!=='shorts')return;el.src=src}
+ if(!el.getAttribute('src')){if(el._loading)return;el._loading=true;let r=null;try{r=await videoSrc(v)}catch(e){}el._loading=false;if(!r)return;if(r.revoke)shortUrls.push(r.src);if(route.parts[0]!=='shorts')return;el.src=r.src}
  el.muted=!!S.kv.shortsMuted;try{await el.play()}catch(e){el.muted=true;el.play().catch(()=>{})}
- if(!sec._seen){sec._seen=true;v.views=(v.views||0)+1;saveV(v);const m=me();if(m&&!m.historyPaused){m.history=m.history.filter(h=>h.id!==id);m.history.unshift({id,at:Date.now()});saveC(m)}}
+ if(!sec._seen){sec._seen=true;addView(v);const m=me();if(m&&!m.historyPaused){m.history=m.history.filter(h=>h.id!==id);m.history.unshift({id,at:Date.now()});saveC(m)}}
 }
 function updateShortsUI(){$$('.short').forEach(s=>{const v=vid(s.dataset.id);if(v)$('.sact',s).innerHTML=shortActs(v)});$$('.ssub').forEach(e=>{const c=chan(e.dataset.ch);if(c)e.innerHTML=shortSub(c)})}
 
@@ -1114,8 +1296,9 @@ function renderStudio(tab){
   body=`<h1>Channel dashboard</h1><div class="stats"><div class="stat"><span class="sm">Subscribers</span><b>${subsList.length.toLocaleString()}</b></div><div class="stat"><span class="sm">Total views</span><b>${tv.toLocaleString()}</b></div><div class="stat"><span class="sm">Videos</span><b>${mine.length}</b></div><div class="stat"><span class="sm">Likes</span><b>${tl.toLocaleString()}</b></div><div class="stat"><span class="sm">Comments</span><b>${cms.length.toLocaleString()}</b></div><div class="stat"><span class="sm">Storage used</span><b id="stor">…</b></div></div>
   ${last?`<div class="panel"><h3>Latest video performance</h3><div style="display:flex;gap:16px;flex-wrap:wrap"><img src="${thumbUrl(last)}" style="width:240px;aspect-ratio:16/9;object-fit:cover;border-radius:8px" alt=""><div><a class="ttl" href="#/watch/${last.id}" dir="auto">${esc(last.title)}</a><div class="sm">${fullDate(last.created)} • ${esc(last.visibility)}</div><div class="sm" style="margin-top:8px">Views: <b style="color:var(--tx)">${(last.views||0).toLocaleString()}</b> · Likes: <b style="color:var(--tx)">${last.likes||0}</b> · Comments: <b style="color:var(--tx)">${S.comments.filter(c=>c.videoId===last.id).length}</b></div><div style="display:flex;gap:8px;margin-top:12px"><button class="btn gray" data-act="editV" data-id="${last.id}">${I.edit} Edit</button><button class="btn gray" data-act="share" data-id="${last.id}">${I.share} Share</button></div></div></div></div>`:`<div class="panel"><h3>Want to see metrics on your recent video?</h3><p class="sm">Upload and publish a video to get started.</p><button class="btn pri" data-act="upload">Upload videos</button></div>`}
   ${top.length?`<div class="panel"><h3>Top videos</h3>${top.map(v=>`<div style="display:flex;align-items:center;gap:12px;padding:6px 0"><img src="${thumbUrl(v)}" style="width:80px;aspect-ratio:16/9;object-fit:cover;border-radius:4px" alt=""><a href="#/watch/${v.id}" style="flex:1" dir="auto">${esc(v.title)}</a><span class="sm">${(v.views||0).toLocaleString()} views</span></div>`).join('')}</div>`:''}
-  <div class="panel"><h3>Recent subscribers</h3>${subsList.length?subsList.map(c=>`<a href="#/channel/${c.id}" style="display:flex;align-items:center;gap:12px;padding:6px 0">${avatar(c,32)}${esc(c.name)}</a>`).join(''):'<p class="sm">No subscribers yet. Tip: create a second channel from the account menu and subscribe to test it!</p>'}</div>`;
-  setTimeout(async()=>{const e=$('#stor');if(!e)return;const used=mine.reduce((a,v)=>a+(v.size||0),0);e.textContent=fmtBytes(used)},0);
+  <div id="migr"></div><div class="panel"><h3>Recent subscribers</h3>${subsList.length?subsList.map(c=>`<a href="#/channel/${c.id}" style="display:flex;align-items:center;gap:12px;padding:6px 0">${avatar(c,32)}${esc(c.name)}</a>`).join(''):'<p class="sm">No subscribers yet. Tip: create a second channel from the account menu and subscribe to test it!</p>'}</div>`;
+  setTimeout(async()=>{const e=$('#stor');if(!e)return;const used=mine.reduce((a,v)=>a+(v.size||0),0);e.textContent=fmtBytes(used)+(CLOUD?' / 1 GB':'');
+   if(CLOUD){const lv=(await DB.all('videos').catch(()=>[])).filter(v=>!vid(v.id));const g=$('#migr');if(g&&lv.length)g.innerHTML=`<div class="panel" style="border-color:var(--blue)"><h3>${I.upload.replace('<svg','<svg style="display:inline;vertical-align:-5px;color:var(--blue)"')} ${lv.length} video${lv.length===1?'':'s'} saved in this browser</h3><p class="sm">These were uploaded before JeTube went online. Copy them to your online channel so they show up on every device.</p><button class="btn pri" data-act="migrate">Copy them online</button></div>`}},0);
  }else if(tab==='content'){
   body=`<h1 style="display:flex;justify-content:space-between;align-items:center">Channel content <button class="btn pri" data-act="upload">${I.create} Upload</button></h1>${mine.length?`<div class="tblwrap"><table class="tbl"><tr><th>Video</th><th>Visibility</th><th>Date</th><th>Views</th><th>Comments</th><th>Likes</th><th></th></tr>${mine.map(v=>{const n=S.comments.filter(c=>c.videoId===v.id).length,tot=(v.likes||0)+(v.dislikes||0);return `<tr><td><div class="tvid"><a href="#/watch/${v.id}"><img src="${thumbUrl(v)}" alt=""></a><div style="min-width:0"><a class="ttl" href="#/watch/${v.id}" dir="auto">${esc(v.title)}</a><div class="sm">${fmtDur(v.duration)}${isShort(v)?' • Short':''}${v.type==='url'?' • Link':' • '+fmtBytes(v.size)}</div></div></div></td><td>${{public:'🌐 Public',unlisted:'🔗 Unlisted',private:'🔒 Private',scheduled:isLive(v)?'🌐 Public':'⏰ '+fullDate(v.publishAt)}[v.visibility]}</td><td class="sm">${fullDate(v.created)}</td><td>${(v.views||0).toLocaleString()}</td><td>${n}</td><td>${tot?Math.round((v.likes||0)/tot*100)+'%<div class="bar"><i style="width:'+((v.likes||0)/tot*100)+'%"></i></div><span class="sm">'+(v.likes||0)+' likes</span>':'—'}</td><td style="white-space:nowrap"><button class="ib" data-act="editV" data-id="${v.id}" title="Details">${I.edit}</button><button class="ib" data-act="share" data-id="${v.id}" title="Share">${I.share}</button><button class="ib" data-act="delV" data-id="${v.id}" title="Delete forever">${I.trash}</button></td></tr>`}).join('')}</table></div>`:`<div class="panel"><p class="sm">No content available.</p><button class="btn pri" data-act="upload">Upload videos</button></div>`}`;
  }else if(tab==='comments'){
@@ -1161,6 +1344,7 @@ function renderEmbed(id){const v=vid(id);if(!v||!canSee(v)){page(`<div class="em
 /* ================= channels / accounts ================= */
 function uniqueHandle(h,exceptId){h=(h||'channel').toLowerCase().replace(/[^\p{L}\p{N}_.-]+/gu,'').slice(0,30)||'channel';let x=h,n=1;while(S.channels.some(c=>c.id!==exceptId&&!c.remote&&c.handle.toLowerCase()===x.toLowerCase()))x=h+(++n);return x}
 function openCreateChannel(){
+ if(CLOUD){if(!SESSION)return openAuth('signup');if(!me())return openChannelSetup();return toast('Each account has one channel. Sign out to create another account.')}
  let av=null,edited=false;const first=!S.channels.some(c=>!c.remote);
  const bg=modal(`<div class="mh">${first?'Create your channel':'Create a new channel'}<button class="ib" data-close>${I.x}</button></div><div class="mb"><p class="sm" style="margin-top:0">Channels live in this browser. You can make several and switch between them from the account menu.</p><div style="text-align:center;margin:16px 0"><label style="cursor:pointer;display:inline-block"><span id="ccav">${avatar(null,96)}</span><input type="file" accept="image/*" hidden id="ccfile"></label><div class="lnk" style="margin-top:6px;font-weight:500">Select picture</div></div><label class="fld"><label>Name</label><input id="ccname" maxlength="50" placeholder="Your channel name" dir="auto"></label><label class="fld"><label>Handle</label><input id="cchandle" maxlength="30" placeholder="yourhandle"></label></div><div class="mf"><button class="btn" data-close>Cancel</button><button class="btn pri" id="ccok">Create channel</button></div>`);
  const nm=$('#ccname',bg),hd=$('#cchandle',bg);nm.focus();
@@ -1171,15 +1355,17 @@ function openCreateChannel(){
   S.channels.push(c);await saveC(c);await setKV('current',c.id);bg.close();toast('Welcome to '+APP+', '+name+'!');rerender()};
 }
 function acctMenu(anchor){
- const m=me(),own=S.channels.filter(c=>!c.remote);let h='';
+ if(CLOUD){if(!SESSION)return openAuth();if(!me())return openChannelSetup()}
+ const m=me(),own=CLOUD?[]:S.channels.filter(c=>!c.remote);let h='';
  if(m)h+=`<div class="ahead">${avatar(m,40)}<div><b dir="auto">${esc(m.name)}</b><div>@${esc(m.handle)}</div><a class="lnk" href="#/channel/${m.id}">View your channel</a></div></div><hr><a class="pi" href="#/studio">${I.studio} ${APP} Studio</a><a class="pi" href="#/you">${I.you} Your library</a><hr>`;
  if(own.length)h+=`<div class="plabel">Switch account</div>`+own.map(c=>`<button class="pi" data-act="switch" data-ch="${c.id}">${avatar(c,28)}<span style="flex:1;overflow:hidden;text-overflow:ellipsis" dir="auto">${esc(c.name)}</span>${m&&c.id===m.id?I.check:''}</button>`).join('');
- h+=`<button class="pi" data-act="newChannel">${I.plus} Create a channel</button>${m?`<button class="pi" data-act="signOut">${I.exit} Sign out (browse as guest)</button>`:''}<hr>
+ h+=CLOUD?`<div class="plabel">Signed in as ${esc(SESSION.user.email||'')}</div><button class="pi" data-act="signOut">${I.exit} Sign out</button><hr>`:`<button class="pi" data-act="newChannel">${I.plus} Create a channel</button>${m?`<button class="pi" data-act="signOut">${I.exit} Sign out (browse as guest)</button>`:''}<hr>`;h+=`
  <button class="pi" data-act="theme">${I.moon} Appearance: ${S.kv.light?'Light':'Dark'}</button><button class="pi" data-act="keys">${I.kbd} Keyboard shortcuts</button><button class="pi" data-act="storage">${I.db} Storage</button><button class="pi" data-act="about">${I.info} How this site works</button>`;
  popover(anchor,h);
 }
 async function deleteChannel(){
  const m=me();if(!m)return;if(!await confirmDlg('Delete channel?',`This permanently deletes <b>${esc(m.name)}</b>, its ${S.videos.filter(v=>v.channelId===m.id).length} videos, posts and playlists from this browser.`,'Delete channel',true))return;
+ if(CLOUD){const bg=modal(`<div class="mb">${busy('Deleting channel…')}</div>`);bg.sticky=true;for(const v of S.videos.filter(x=>x.channelId===m.id))await deleteVideo(v.id,true);try{await cloudRemoveFolder(m.id)}catch(e){}const {error}=await sb.from('channels').delete().eq('id',m.id);bg.sticky=false;bg.close();if(error)return toast(friendly(error));localStorage.removeItem('jt_pending');await sb.auth.signOut();toast('Channel deleted');location.hash='#/';location.reload();return}
  for(const v of S.videos.filter(x=>x.channelId===m.id))await deleteVideo(v.id,true);
  for(const p of S.posts.filter(x=>x.channelId===m.id)){await DB.del('posts',p.id)}S.posts=S.posts.filter(p=>p.channelId!==m.id);
  for(const c of S.channels)if(c.subscriptions.includes(m.id)){c.subscriptions=c.subscriptions.filter(x=>x!==m.id);saveC(c)}
@@ -1228,9 +1414,9 @@ function openUpload(){
  const body=$('#upb',bg);
  const step1=()=>{
   $$('.mf',bg).forEach(e=>e.remove());
-  body.innerHTML=`<div class="drop" id="drop"><div class="big">${I.upload}</div><h3>Drag and drop a video file to upload</h3><p class="sm">Up to 100 hours long. MP4 or WebM work best. The file is saved in this browser.</p><label class="btn pri">Select file<input type="file" accept="video/*,.mkv,.mov,.m4v" hidden id="upfile"></label></div>
+  body.innerHTML=`<div class="drop" id="drop"><div class="big">${I.upload}</div><h3>Drag and drop a video file to upload</h3><p class="sm">Up to 100 hours long. MP4 or WebM work best. ${CLOUD?'The file is uploaded to your online channel.':'The file is saved in this browser.'}</p><label class="btn pri">Select file<input type="file" accept="video/*,.mkv,.mov,.m4v" hidden id="upfile"></label></div>
   <div class="or">or</div><label class="fld"><label>Paste a direct video link (.mp4 / .webm) — linked videos can be watched by anyone you share with</label><div style="display:flex;gap:8px;align-items:center"><input id="upurl" placeholder="https://yoursite.com/videos/clip.mp4"><button class="btn pri" id="upurlgo" type="button">Next</button></div></label>
-  <div class="tip sm">${I.info}<div><b style="color:var(--tx)">Want videos everyone can watch?</b> Put an .mp4 in your GitHub repo (each file must be under 100 MB) or any host that gives a direct link, then paste the link above. Uploaded files stay in this browser only.</div></div>`;
+  <div class="tip sm">${I.info}<div>${CLOUD?`<b style="color:var(--tx)">Free online space is 1 GB in total</b> for the whole site. For very long videos, upload them somewhere else (for example an .mp4 in your GitHub repo) and paste the link above — links don't use any of your space.`:`<b style="color:var(--tx)">Want videos everyone can watch?</b> Put an .mp4 in your GitHub repo (each file must be under 100 MB) or any host that gives a direct link, then paste the link above. Uploaded files stay in this browser only.`}</div></div>`;
   const drop=$('#drop',body);
   ['dragenter','dragover'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add('over')}));
   ['dragleave','drop'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('over')}));
@@ -1245,7 +1431,8 @@ function openUpload(){
   body.innerHTML=busy('Reading video…');const src=file?URL.createObjectURL(file):url;let info;
   try{info=await probe(src,!file)}catch(e){if(file)URL.revokeObjectURL(src);return fail(file?"Your browser can't read this video format. Try MP4 (H.264) or WebM.":"That link didn't load as a video. Make sure it points straight to a video file (ending in .mp4 or .webm) and that the site allows playing it elsewhere.")}
   if(info.duration>MAX_DUR){if(file)URL.revokeObjectURL(src);return fail(`This video is ${fmtDur(info.duration)} long. The maximum length is 100 hours.`)}
-  if(file){try{const est=await navigator.storage.estimate();if(est.quota&&file.size>est.quota-est.usage)toast(`Heads up: this file (${fmtBytes(file.size)}) may be bigger than the free browser storage (${fmtBytes(est.quota-est.usage)}).`,6000)}catch(e){}}
+  if(file&&CLOUD){const used=S.videos.reduce((a,v)=>a+(v.size||0),0);if(file.size+used>1024**3)toast(`Heads up: this file is ${fmtBytes(file.size)}. The free online space is about 1 GB for the whole site, so the upload may fail.`,7000)}
+  if(file&&!CLOUD){try{const est=await navigator.storage.estimate();if(est.quota&&file.size>est.quota-est.usage)toast(`Heads up: this file (${fmtBytes(file.size)}) may be bigger than the free browser storage (${fmtBytes(est.quota-est.usage)}).`,6000)}catch(e){}}
   body.innerHTML=busy('Making thumbnails…');const frames=[];
   if(!info.nocors)for(const f of [.12,.37,.62,.87]){try{frames.push(await grabFrame(info.el,Math.max(.1,info.duration*f)))}catch(e){break}}
   info.el.removeAttribute('src');info.el.load();
@@ -1256,15 +1443,17 @@ function openUpload(){
  const form=(file,url,src,info,frames,title0)=>{
   const st={thumbs:frames,sel:0,urls:[],subs:null,subsName:''};const short=info.duration<=180&&info.height>=info.width&&info.height>0;
   body.innerHTML=`<div class="uform"><div>${detailsLeft({title:title0,category:'Entertainment'})}</div><div><div class="prev"><video src="${esc(src)}" controls playsinline muted></video><div class="previnfo"><div class="sm">Length</div><b>${fmtDur(info.duration)}</b>${info.width?`<div class="sm" style="margin-top:8px">Size</div>${info.width} × ${info.height}`:''}<div class="sm" style="margin-top:8px">${file?'File':'Link'}</div><div style="word-break:break-all">${esc(file?file.name+' · '+fmtBytes(file.size):url)}</div>${short?'<span class="badge">Will appear in Shorts</span>':''}</div></div>${visHTML('public')}</div></div>`;
-  bg.querySelector('.modal').insertAdjacentHTML('beforeend',`<div class="mf"><span class="sm" style="flex:1">${file?'Saved only in this browser':'Linked video — shareable everywhere'}</span><button class="btn" id="upcancel">Back</button><button class="btn pri" id="upgo">Publish</button></div>`);
+  bg.querySelector('.modal').insertAdjacentHTML('beforeend',`<div class="mf"><span class="sm" style="flex:1">${CLOUD?(file?'Uploads to your online channel':'Linked video'):file?'Saved only in this browser':'Linked video — shareable everywhere'}</span><button class="btn" id="upcancel">Back</button><button class="btn pri" id="upgo">Publish</button></div>`);
   bindDetails(body,st);$('#ut',body).focus();
   $('#upcancel',bg).onclick=()=>{if(file)URL.revokeObjectURL(src);liveSrc=null;step1()};
   $('#upgo',bg).onclick=async()=>{
    const d=readDetails(body,st);if(!d.title)return toast('Add a title');if(d.visibility==='scheduled'&&!(d.publishAt>Date.now()))return toast('Pick a future date and time to schedule');
    const v={id:uid('v'),channelId:m.id,title:d.title,desc:d.desc,tags:d.tags,category:d.category,visibility:d.visibility,publishAt:d.publishAt,type:file?'file':'url',url:file?null:url,mime:file?file.type:'',fileName:file?file.name:'',size:file?file.size:0,duration:info.duration,width:info.width,height:info.height,thumb:d.thumb,subs:d.subs,created:Date.now(),views:0,likes:0,dislikes:0,commentsOff:d.commentsOff,pinned:null,notified:false};
    bg.sticky=true;$('#upgo',bg).disabled=true;const ov=document.createElement('div');ov.className='busyov';ov.innerHTML=`<div><div class="spin"></div><b>Publishing…</b><div class="sm" style="color:#ccc;margin-top:6px">${file&&file.size>5e8?'Big files can take a while to save. Keep this tab open.':'Almost done'}</div></div>`;bg.querySelector('.modal').appendChild(ov);
-   try{if(file){try{await navigator.storage.persist()}catch(e){}await DB.put('files',{id:v.id,blob:file})}if(isLive(v))v.notified=true;await DB.put('videos',v)}
-   catch(e){console.error(e);ov.remove();bg.sticky=false;$('#upgo',bg).disabled=false;DB.del('files',v.id).catch(()=>{});return toast(e&&e.name==='QuotaExceededError'?'Not enough browser storage for this file. Free some space or use a video link instead.':'Saving failed: '+(e&&e.message||e),7000)}
+   try{if(isLive(v))v.notified=true;
+    if(CLOUD){const msg=$('.sm',ov);await cloudPublish(v,file,p=>{msg.textContent=`Uploading ${Math.round(p*100)}% — keep this tab open`})}
+    else{if(file){try{await navigator.storage.persist()}catch(e){}await DB.put('files',{id:v.id,blob:file})}await DB.put('videos',v)}}
+   catch(e){console.error(e);ov.remove();bg.sticky=false;$('#upgo',bg).disabled=false;if(CLOUD)cloudRemoveFolder(m.id+'/'+v.id).catch(()=>{});else DB.del('files',v.id).catch(()=>{});return toast(e&&e.name==='QuotaExceededError'?'Not enough browser storage for this file. Free some space or use a video link instead.':'Upload failed: '+(CLOUD?friendly(e):(e&&e.message||e)),8000)}
    S.videos.push(v);if(isLive(v))notifySubs(v);bg.sticky=false;liveSrc=null;bg.close();if(file)setTimeout(()=>URL.revokeObjectURL(src),2000);
    toast(v.visibility==='scheduled'?'Scheduled for '+new Date(v.publishAt).toLocaleString():'Video published!');location.hash='#/watch/'+v.id;
   };
@@ -1276,7 +1465,7 @@ function openUpload(){
 function openEdit(id){
  const v=vid(id),m=me();if(!v||!m||m.id!==v.channelId)return;
  const st={thumbs:[v.thumb],sel:0,urls:[],subs:v.subs||null,subsName:v.subs?'Current subtitles':''};
- st.pick=async()=>{let src;if(v.type==='url')src=v.url;else{const f=await DB.get('files',v.id);if(!f)throw new Error('missing');src=URL.createObjectURL(f.blob)}const info=await probe(src,v.type==='url');const out=[];if(!info.nocors)for(const f of [.1,.3,.5,.7,.9])out.push(await grabFrame(info.el,v.duration*f));info.el.removeAttribute('src');if(v.type==='file')URL.revokeObjectURL(src);return out};
+ st.pick=async()=>{const r=await videoSrc(v);if(!r)throw new Error('missing');const info=await probe(r.src,!!r.remote);const out=[];if(!info.nocors)for(const f of [.1,.3,.5,.7,.9])out.push(await grabFrame(info.el,v.duration*f));info.el.removeAttribute('src');if(r.revoke)URL.revokeObjectURL(r.src);return out};
  const bg=modal(`<div class="mh">Video details<button class="ib" data-close>${I.x}</button></div><div class="mb"><div class="uform"><div>${detailsLeft(v)}</div><div><div class="prev"><img src="${thumbUrl(v)}" style="width:100%;aspect-ratio:16/9;object-fit:cover;display:block" alt=""><div class="previnfo"><div class="sm">Video link</div><a class="lnk" href="#/watch/${v.id}" data-close>${esc(baseURL()+'#/watch/'+v.id)}</a><div class="sm" style="margin-top:8px">Length</div>${fmtDur(v.duration)}<div class="sm" style="margin-top:8px">Stats</div>${(v.views||0).toLocaleString()} views · ${v.likes||0} likes · ${v.dislikes||0} dislikes</div></div>${visHTML(v.visibility,v.publishAt)}</div></div></div><div class="mf"><button class="btn danger" id="edel">${I.trash} Delete</button><span style="flex:1"></span><button class="btn" data-close>Cancel</button><button class="btn pri" id="esave">Save</button></div>`,{wide:true});
  const body=$('.mb',bg);bindDetails(body,st);
  $('#esave',bg).onclick=async()=>{const d=readDetails(body,st);if(!d.title)return toast('Add a title');if(d.visibility==='scheduled'&&!(d.publishAt>Date.now())&&d.publishAt!==v.publishAt)return toast('Pick a future date and time');
@@ -1286,23 +1475,26 @@ function openEdit(id){
 }
 async function deleteVideo(id,quiet){
  if(P.vid===id)closeMini();
- await DB.del('files',id).catch(()=>{});await DB.del('videos',id).catch(()=>{});
- for(const c of S.comments.filter(x=>x.videoId===id))await DB.del('comments',c.id).catch(()=>{});
+ if(CLOUD){const v=vid(id);if(v){try{await cloudRemoveFolder(v.channelId+'/'+id)}catch(e){}const {error}=await sb.from('videos').delete().eq('id',id);if(error){toast(friendly(error));return}}}
+ else{await DB.del('files',id).catch(()=>{});await DB.del('videos',id).catch(()=>{});
+ for(const c of S.comments.filter(x=>x.videoId===id))await DB.del('comments',c.id).catch(()=>{})}
  S.comments=S.comments.filter(c=>c.videoId!==id);S.videos=S.videos.filter(v=>v.id!==id);
  for(const c of S.channels){let ch=false;if(c.watchLater.includes(id)){c.watchLater=c.watchLater.filter(x=>x!==id);ch=true}if(c.liked.includes(id)){c.liked=c.liked.filter(x=>x!==id);ch=true}for(const p of c.playlists)if(p.items.includes(id)){p.items=p.items.filter(x=>x!==id);ch=true}if(ch)saveC(c)}
 }
 async function downloadV(v){
  if(v.type==='url'){window.open(v.url,'_blank','noopener');return}
- const f=await DB.get('files',v.id).catch(()=>null);if(!f)return toast('The file for this video is not in this browser');
- const ext=(v.fileName&&v.fileName.match(/\.[^.]+$/)||[''])[0]||({'video/webm':'.webm','video/quicktime':'.mov'}[f.blob.type]||'.mp4');
- const u=URL.createObjectURL(f.blob),a=document.createElement('a');a.href=u;a.download=(v.title.replace(/[\\/:*?"<>|]+/g,'_')||'video')+ext;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),120000);toast('Download started');
+ toast('Preparing download…');let blob=null;
+ try{const r=await videoSrc(v);if(r){if(r.revoke){blob=await (await fetch(r.src)).blob();URL.revokeObjectURL(r.src)}else blob=await (await fetch(r.src)).blob()}}catch(e){}
+ if(!blob)return toast(CLOUD?"Couldn't download this video":'The file for this video is not in this browser');
+ const ext=(v.fileName&&v.fileName.match(/\.[^.]+$/)||[''])[0]||({'video/webm':'.webm','video/quicktime':'.mov'}[blob.type]||'.mp4');
+ const u=URL.createObjectURL(blob),a=document.createElement('a');a.href=u;a.download=(v.title.replace(/[\\/:*?"<>|]+/g,'_')||'video')+ext;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),120000);toast('Download started');
 }
 
 /* ================= share ================= */
 async function openShare(v){
  const t0=P.v&&P.v.id===v.id?Math.floor(P.el.currentTime||0):0;
  const bg=modal(`<div class="mh">Share<button class="ib" data-close>${I.x}</button></div><div class="mb"><div class="socs" id="socs"></div><div class="shlink"><input id="shurl" readonly value="Making link…"><button class="btn pri" id="shcopy">Copy</button></div><label class="chk"><input type="checkbox" id="shat" ${t0>3?'checked':''}> Start at <input id="shatv" value="${fmtDur(t0)}" style="width:72px;background:none;border:0;border-bottom:1px solid var(--line);outline:none"></label>
- <div class="shnote">${v.type==='url'?`${I.globe.replace('<svg','<svg style="width:16px;height:16px;display:inline;vertical-align:-3px"')} <b>Anyone can watch this link.</b> It carries the video's title, thumbnail and video address, so it works on any phone or computer.`:`${I.lock.replace('<svg','<svg style="width:16px;height:16px;display:inline;vertical-align:-3px"')} <b>This video was uploaded as a file</b>, so it is stored in this browser only. People you send the link to will see its title and thumbnail but can't play it. To share a playable video, upload it with <b>Paste a video link</b>.`}</div>
+ <div class="shnote">${CLOUD?(v.visibility==='private'?`${I.lock.replace('<svg','<svg style="width:16px;height:16px;display:inline;vertical-align:-3px"')} <b>This video is private</b>, so only you can open the link. Change it to Public or Unlisted in Studio to share it.`:`${I.globe.replace('<svg','<svg style="width:16px;height:16px;display:inline;vertical-align:-3px"')} <b>Anyone with this link can watch</b> on any phone or computer.`):v.type==='url'?`${I.globe.replace('<svg','<svg style="width:16px;height:16px;display:inline;vertical-align:-3px"')} <b>Anyone can watch this link.</b> It carries the video's title, thumbnail and video address, so it works on any phone or computer.`:`${I.lock.replace('<svg','<svg style="width:16px;height:16px;display:inline;vertical-align:-3px"')} <b>This video was uploaded as a file</b>, so it is stored in this browser only. People you send the link to will see its title and thumbnail but can't play it. To share a playable video, upload it with <b>Paste a video link</b>.`}</div>
  <details><summary>Embed</summary><textarea class="code" readonly id="shemb"></textarea><button class="btn gray" id="embcopy">Copy embed code</button></details></div>`);
  let base='';try{base=await shareLink(v)}catch(e){base=baseURL()+'#/watch/'+v.id}
  const at=$('#shat',bg),atv=$('#shatv',bg),out=$('#shurl',bg);
@@ -1351,8 +1543,9 @@ function cMenu(anchor,id){
  popover(anchor,h);
 }
 function openKeys(){modal(`<div class="mh">Keyboard shortcuts<button class="ib" data-close>${I.x}</button></div><div class="mb"><div class="kbd">${[['K / Space','Play / pause'],['J / L','Back / forward 10 seconds'],['← / →','Back / forward 5 seconds'],['↑ / ↓','Volume up / down'],['M','Mute'],['F','Fullscreen'],['T','Theater mode'],['C','Subtitles on / off'],['Shift + > / <','Speed up / slow down'],['0 – 9','Jump to 0% – 90%'],['Shift + N','Next video'],['/','Search'],['?','This list'],['Esc','Close menus']].map(([k,d])=>`<kbd>${k}</kbd><span>${d}</span>`).join('')}</div></div>`)}
-function openAbout(){modal(`<div class="mh">How ${APP} works<button class="ib" data-close>${I.x}</button></div><div class="mb" style="line-height:22px"><p style="margin-top:0"><b>No server needed.</b> ${APP} is one HTML file. Videos, channels, comments, likes and playlists are saved in <b>this browser</b> (IndexedDB). That's why it runs on GitHub Pages and handles uploads up to 100 hours long.</p><p><b>Uploaded files</b> can be watched in the browser they were uploaded from. If someone else opens the share link, they see the title and thumbnail only.</p><p><b>Linked videos</b> (Upload → "Paste a video link") play anywhere. Their share links carry the video's details, so friends can watch, subscribe and save them on their own device.</p><p><b>Channels:</b> make several from the account menu and switch between them to subscribe, comment and get notifications.</p><p><b>Storage:</b> the browser decides how much space you get, usually a share of your free disk. Clearing site data deletes everything.</p></div>`)}
+function openAbout(){if(CLOUD)return modal(`<div class="mh">How ${APP} works<button class="ib" data-close>${I.x}</button></div><div class="mb" style="line-height:22px"><p style="margin-top:0"><b>${APP} is online.</b> Accounts, channels, videos, comments, likes, subscriptions and playlists are saved on the server, so they show up on every phone and computer.</p><p><b>Space:</b> the free plan has about 1 GB of video space for the whole site. Big uploads are split into pieces automatically. For very long videos, paste a link to a video hosted somewhere else instead.</p><p><b>Accounts:</b> one channel per account. Sign out to switch accounts.</p></div>`);modal(`<div class="mh">How ${APP} works<button class="ib" data-close>${I.x}</button></div><div class="mb" style="line-height:22px"><p style="margin-top:0"><b>No server needed.</b> ${APP} is one HTML file. Videos, channels, comments, likes and playlists are saved in <b>this browser</b> (IndexedDB). That's why it runs on GitHub Pages and handles uploads up to 100 hours long.</p><p><b>Uploaded files</b> can be watched in the browser they were uploaded from. If someone else opens the share link, they see the title and thumbnail only.</p><p><b>Linked videos</b> (Upload → "Paste a video link") play anywhere. Their share links carry the video's details, so friends can watch, subscribe and save them on their own device.</p><p><b>Channels:</b> make several from the account menu and switch between them to subscribe, comment and get notifications.</p><p><b>Storage:</b> the browser decides how much space you get, usually a share of your free disk. Clearing site data deletes everything.</p></div>`)}
 async function openStorage(){
+ if(CLOUD){const m=me(),mine=m?S.videos.filter(v=>v.channelId===m.id).reduce((a,v)=>a+(v.size||0),0):0,all=S.videos.reduce((a,v)=>a+(v.size||0),0);return modal(`<div class="mh">Online storage<button class="ib" data-close>${I.x}</button></div><div class="mb"><div class="stats" style="grid-template-columns:1fr 1fr"><div class="stat"><span class="sm">Your videos</span><b>${fmtBytes(mine)}</b></div><div class="stat"><span class="sm">Whole site</span><b>${fmtBytes(all)} / 1 GB</b></div></div><div class="bar" style="height:10px"><i style="width:${Math.min(100,all/1024**3*100)}%"></i></div><p class="sm">Free plan: about 1 GB of uploaded video for the whole site. Linked videos don't count.</p></div>`)}
  let est={},pers=false;try{est=await navigator.storage.estimate();pers=await navigator.storage.persisted()}catch(e){}
  const used=S.videos.reduce((a,v)=>a+(v.size||0),0);
  const bg=modal(`<div class="mh">Storage<button class="ib" data-close>${I.x}</button></div><div class="mb"><div class="stats" style="grid-template-columns:1fr 1fr"><div class="stat"><span class="sm">Videos saved here</span><b>${fmtBytes(used)}</b></div><div class="stat"><span class="sm">Space available</span><b>${est.quota?fmtBytes(est.quota-est.usage):'?'}</b></div></div>${est.quota?`<div class="bar" style="height:10px"><i style="width:${Math.min(100,est.usage/est.quota*100)}%"></i></div><p class="sm">${fmtBytes(est.usage)} of ${fmtBytes(est.quota)} used by this site</p>`:''}<p class="sm">Persistent storage: <b style="color:var(--tx)">${pers?'On — the browser won\'t auto-delete your videos':'Off — the browser may clear data when the disk gets full'}</b></p>${pers?'':`<button class="btn pri" id="persist">Turn on persistent storage</button>`}</div>`);
@@ -1376,10 +1569,11 @@ function doSearch(q){q=q.trim();hideSugg();$('#sq').blur();document.body.classLi
 const A={
  side(){const b=document.body;if(b.classList.contains('dmode')||innerWidth<1312)b.classList.toggle('drawer');else{setKV('sideMini',!S.kv.sideMini);layout()}},
  mobSearch(){document.body.classList.add('msearch');$('#sq').focus()},mobBack(){document.body.classList.remove('msearch')},
- upload:openUpload,newChannel:openCreateChannel,acct:el=>acctMenu(el),notifs:el=>openNotifs(el),
+ upload:openUpload,newChannel:openCreateChannel,acct:el=>acctMenu(el),signIn:()=>openAuth(),notifs:el=>openNotifs(el),
  notifClear(){const m=me();m.notifications=[];saveC(m);closePop();updateTop()},
+ migrate:()=>migrateLocal(),
  async switch(el){await setKV('current',el.dataset.ch);toast('Switched to '+chan(el.dataset.ch).name);rerender()},
- async signOut(){await setKV('current',null);toast('Browsing as guest');rerender()},
+ async signOut(){if(CLOUD){await syncChain;await sb.auth.signOut();location.hash='#/';location.reload();return}await setKV('current',null);toast('Browsing as guest');rerender()},
  theme(){const l=!S.kv.light;setKV('light',l);document.body.classList.toggle('light',l);$('meta[name=theme-color]').content=l?'#ffffff':'#0f0f0f'},
  keys:openKeys,about:openAbout,storage:openStorage,
  vmenu:el=>vMenu(el,el.dataset.id),wl:el=>toggleWL(el.dataset.id),
@@ -1428,7 +1622,7 @@ const A={
  shortToggle(el){el.paused?el.play().catch(()=>{}):el.pause()},
  shortMute(){setKV('shortsMuted',!S.kv.shortsMuted);$$('.short video').forEach(v=>v.muted=!!S.kv.shortsMuted);$$('.smute').forEach(b=>b.innerHTML=S.kv.shortsMuted?I.mute:I.vol)},
  async postNew(){const m=me(),tx=$('#postTx').value.trim(),f=$('#postImg').files[0];if(!tx&&!f)return toast('Write something first');const p={id:uid('po'),channelId:m.id,text:tx,image:f?await resizeImg(f,1280,1280,false):null,created:Date.now(),likes:0};S.posts.push(p);await savePost(p);for(const c of S.channels)if(!c.remote&&c.subscriptions.includes(m.id)&&c.bells[m.id]!=='none')notify(c.id,{type:'post',from:m.id,text:tx||'(image)',postId:p.id});toast('Posted');rerender()},
- async postDel(el){if(!await confirmDlg('Delete post?','Delete this post permanently?','Delete',true))return;S.posts=S.posts.filter(p=>p.id!==el.dataset.id);await DB.del('posts',el.dataset.id);rerender()},
+ async postDel(el){if(!await confirmDlg('Delete post?','Delete this post permanently?','Delete',true))return;S.posts=S.posts.filter(p=>p.id!==el.dataset.id);await delRow('posts',el.dataset.id);rerender()},
  postLike(el){const m=requireMe();if(!m)return;const p=S.posts.find(x=>x.id===el.dataset.id);if(m.postLikes[p.id]){delete m.postLikes[p.id];p.likes=Math.max(0,(p.likes||0)-1)}else{m.postLikes[p.id]=1;p.likes=(p.likes||0)+1}saveC(m);savePost(p);rerender()},
  async cuSave(){const m=me(),n=$('#cuName').value.trim();if(!n)return toast('Name cannot be empty');m.name=n;m.handle=uniqueHandle($('#cuHandle').value||n,m.id);m.desc=$('#cuDesc').value;await saveC(m);toast('Channel updated');rerender()},
  async cbRemove(){const m=me();m.banner=null;await saveC(m);rerender()},async caRemove(){const m=me();m.avatar=null;await saveC(m);rerender()},
@@ -1446,7 +1640,7 @@ function rate(id,val,quiet){
 function rateComment(id,val){
  const m=requireMe();if(!m)return;const c=S.comments.find(x=>x.id===id);const cur=m.cLikes[id]||0;
  if(cur===1)c.likes=Math.max(0,(c.likes||0)-1);const nv=cur===val?0:val;if(nv===1)c.likes=(c.likes||0)+1;
- if(nv)m.cLikes[id]=nv;else delete m.cLikes[id];saveCm(c);saveC(m);refreshComments();
+ if(nv)m.cLikes[id]=nv;else delete m.cLikes[id];if(!CLOUD)saveCm(c);saveC(m);refreshComments();
 }
 function postComment(text,parent){
  const m=requireMe();if(!m)return;const v=curV();if(!v)return;text=String(text||'').trim();if(!text)return;
@@ -1456,7 +1650,7 @@ function postComment(text,parent){
  if(!parent||!S.comments.some(x=>x.id===parent&&x.channelId===v.channelId))notify(v.channelId,{type:'comment',from:m.id,videoId:v.id,text});
  refreshComments();toast(parent?'Reply added':'Comment added');
 }
-function removeComment(id){const kill=S.comments.filter(c=>c.id===id||c.parent===id);for(const c of kill)DB.del('comments',c.id).catch(()=>{});S.comments=S.comments.filter(c=>!kill.includes(c))}
+function removeComment(id){const kill=S.comments.filter(c=>c.id===id||c.parent===id);for(const c of kill)delRow('comments',c.id);S.comments=S.comments.filter(c=>!kill.includes(c))}
 function autosize(t){t.style.height='auto';t.style.height=t.scrollHeight+'px'}
 
 /* ---- global listeners ---- */
@@ -1506,15 +1700,27 @@ document.addEventListener('keydown',e=>{
 });
 addEventListener('resize',()=>{layout()});
 addEventListener('hashchange',()=>router());
-addEventListener('pagehide',()=>saveProgress());
+addEventListener('pagehide',()=>{saveProgress();if(CLOUD)saveMe(true)});
+document.addEventListener('visibilitychange',()=>{if(CLOUD){if(document.hidden)saveMe(true);else cloudRefresh()}});
 
 /* ================= boot ================= */
 (async function boot(){
  try{await DB.open()}catch(e){document.body.innerHTML='<div style="padding:40px;font:16px sans-serif;color:#eee;background:#0f0f0f;height:100vh">This browser blocked storage (IndexedDB), so JeTube can\'t save videos. If you\'re in a private window, open it in a normal one.</div>';return}
  const [vs,cs,cms,ps,kv]=await Promise.all(['videos','channels','comments','posts','kv'].map(s=>DB.all(s).catch(()=>[])));
- S.videos=vs;S.channels=cs.map(normChannel);S.comments=cms;S.posts=ps;kv.forEach(r=>S.kv[r.k]=r.v);
+ kv.forEach(r=>S.kv[r.k]=r.v);
+ if(CLOUD){
+  const fail=t=>{document.body.innerHTML=`<div style="padding:40px;font:16px/1.5 sans-serif;color:#eee;background:#0f0f0f;min-height:100vh"><h2>JeTube can't connect</h2><p>${t}</p><button onclick="location.reload()" style="padding:8px 16px;border-radius:18px;border:0;background:#3ea6ff;font-weight:600;cursor:pointer">Try again</button></div>`};
+  if(!window.supabase)return fail('The online service didn\'t load. Check your internet connection.');
+  sb=window.supabase.createClient(SB_URL,CONFIG.SUPABASE_KEY,{auth:{flowType:'pkce',persistSession:true,autoRefreshToken:true,detectSessionInUrl:true}});
+  try{SESSION=(await sb.auth.getSession()).data.session}catch(e){SESSION=null}
+  if(location.search)history.replaceState(null,'',location.pathname+location.hash);
+  try{await cloudLoad()}catch(e){console.error(e);return fail(/relation|does not exist|schema cache/i.test(e.message||'')?'The database isn\'t set up yet. Run the setup SQL in Supabase (SQL Editor → paste → Run), then try again.':'Error: '+esc(friendly(e))+'<br><span style="color:#aaa">If your Supabase project was paused, open supabase.com and restore it.</span>')}
+  sb.auth.onAuthStateChange((ev,s)=>{SESSION=s;if(ev==='PASSWORD_RECOVERY')setTimeout(openNewPassword,300)});
+  setInterval(()=>cloudRefresh(),45000);
+ }else{S.videos=vs;S.channels=cs.map(normChannel);S.comments=cms;S.posts=ps}
  if(S.kv.light){document.body.classList.add('light');$('meta[name=theme-color]').content='#ffffff'}
  initPlayer();renderTop();router();checkScheduled();setInterval(checkScheduled,30000);
+ if(CLOUD&&SESSION&&!me())afterSignIn();
 })();
 </script>
 </body>

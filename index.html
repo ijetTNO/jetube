@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>iJetTube</title>
+<title>JeTube</title>
 <meta name="theme-color" content="#0f0f0f">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%237c5cff'/%3E%3Cstop offset='1' stop-color='%23ff3e6c'/%3E%3C/linearGradient%3E%3C/defs%3E%3Ccircle cx='12' cy='12' r='11' fill='url(%23g)'/%3E%3Cpath d='M9.5 7.5v9l7-4.5z' fill='%23fff'/%3E%3C/svg%3E">
 <style>
@@ -441,9 +441,9 @@ details summary{cursor:pointer;font-weight:500;margin-top:16px}
 <div id="toasts"></div>
 <script>
 'use strict';
-/* ================= iJetTube — single-file video site =================
+/* ================= JeTube — single-file video site =================
    Everything is saved in the browser (IndexedDB), so it works on GitHub Pages with no server. */
-const APP='iJetTube';
+const APP='JeTube';
 const MAX_DUR=100*3600; // 100 hours
 const CATS=['Autos & Vehicles','Comedy','Education','Entertainment','Film & Animation','Gaming','Howto & Style','Music','News','People & Blogs','Pets & Animals','Science & Technology','Sports','Travel & Events'];
 const COLORS=['#e53935','#d81b60','#8e24aa','#5e35b1','#3949ab','#1e88e5','#039be5','#00897b','#43a047','#7cb342','#f4511e','#6d4c41','#546e7a','#c0ca33','#fb8c00'];
@@ -798,7 +798,7 @@ const rerender=()=>router(true);
 
 /* ================= top bar & sidebar ================= */
 function renderTop(){
- $('header.top').innerHTML=`<div class="tl"><button class="ib" data-act="side" title="Menu">${I.menu}</button><a href="#/" class="logo" title="${APP} Home">${LOGO}<span>iJet<i>Tube</i></span></a></div>
+ $('header.top').innerHTML=`<div class="tl"><button class="ib" data-act="side" title="Menu">${I.menu}</button><a href="#/" class="logo" title="${APP} Home">${LOGO}<span>Je<i>Tube</i></span></a></div>
  <div class="tc"><button class="ib mob" data-act="mobBack" style="margin-right:6px">${I.x}</button><form id="sform" class="sbox" autocomplete="off"><input id="sq" placeholder="Search" aria-label="Search" dir="auto"><button class="sbtn" title="Search">${I.search}</button><div id="sugg" class="sugg" hidden></div></form></div>
  <div class="tr"><button class="ib mob" data-act="mobSearch">${I.search}</button><button class="create" data-act="upload" title="Upload a video">${I.create}<span>Create</span></button><span id="topRight"></span></div>`;
 }
@@ -1510,7 +1510,7 @@ addEventListener('pagehide',()=>saveProgress());
 
 /* ================= boot ================= */
 (async function boot(){
- try{await DB.open()}catch(e){document.body.innerHTML='<div style="padding:40px;font:16px sans-serif;color:#eee;background:#0f0f0f;height:100vh">This browser blocked storage (IndexedDB), so iJetTube can\'t save videos. If you\'re in a private window, open it in a normal one.</div>';return}
+ try{await DB.open()}catch(e){document.body.innerHTML='<div style="padding:40px;font:16px sans-serif;color:#eee;background:#0f0f0f;height:100vh">This browser blocked storage (IndexedDB), so JeTube can\'t save videos. If you\'re in a private window, open it in a normal one.</div>';return}
  const [vs,cs,cms,ps,kv]=await Promise.all(['videos','channels','comments','posts','kv'].map(s=>DB.all(s).catch(()=>[])));
  S.videos=vs;S.channels=cs.map(normChannel);S.comments=cms;S.posts=ps;kv.forEach(r=>S.kv[r.k]=r.v);
  if(S.kv.light){document.body.classList.add('light');$('meta[name=theme-color]').content='#ffffff'}
